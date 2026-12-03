@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Conversation sweeper",
+    "description": "Archive idle conversations and optionally delete them after a retention period. See conversation storage and the past seven days of cleanup."
+  }
+}

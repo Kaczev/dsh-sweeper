@@ -1,0 +1,25 @@
+{
+  "name": "@kaczev/dsh-sweeper",
+  "version": "0.1.0",
+  "description": "Archive idle DeepSeek Harness conversations and expire archived conversation logs.",
+  "license": "MIT",
+  "type": "module",
+  "repository": { "type": "git", "url": "git+https://github.com/Kaczev/dsh-sweeper.git" },
+  "engines": { "dsh": "0.2.2-rc.5" },
+  "exports": {
+    ".": "./src/host.js",
+    "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./docs/design/sweeper-icon.webp"
+  },
+  "files": ["src", "cordis.patch.yml", "locale/*.json", "docs/design/sweeper-icon.webp"],
+  "scripts": { "test": "node --test" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-plugin-manager", "@deepseek-ai/dsh-client-locale"]
+    }
+  }
+}
