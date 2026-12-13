@@ -38,19 +38,20 @@ async function fixture(t, options = {}) {
   if (options.profileManifest) await writeFile(join(domain, 'package.json'), JSON.stringify(options.profileManifest))
 
   const unit = { path: globalPath, descriptor: { name: 'workspace', version: 2 } }
+  const enqueueRegistryOperation = fn => {
+    const task = tail.then(fn)
+    tail = task.catch(() => {})
+    return task
+  }
   const registry = {
     get archivedSessionIds() { return state.archivedSessionIds },
     get pinnedSessionIds() { return state.pinnedSessionIds },
     requireState: () => state,
     setState,
     list: () => [{ detachSession: async id => detached.push(id) }],
-    enqueueOperation(fn) {
-      const task = tail.then(fn)
-      tail = task.catch(() => {})
-      return task
-    },
+    enqueueOperation: enqueueRegistryOperation,
     archiveSession(id) {
-      return this.enqueueOperation(async () => {
+      return enqueueRegistryOperation(async () => {
         if (state.archivedSessionIds.includes(id)) return
         const found = await middleware.get('workspace/session-activity')({ sessionId: id }, async () =>
           activity.has(id) ? [{ kind: 'test' }] : [])
@@ -66,12 +67,15 @@ async function fixture(t, options = {}) {
     async stat(id) {
       const header = headers.get(id)
       if (!header) return undefined
-      const location = this.locate(header)
+      const location = { kind: 'jsonl', path: join(root, '_no-cwd', id, 'session.v4.jsonl') }
       const stats = await lstat(location.path).catch(error => {
         if (error.code !== 'ENOENT') throw error
       })
       if (!stats) return undefined
-      return { header, revision: `${stats.ino}:${stats.mtimeMs}:${stats.size}`, sizeBytes: stats.size, location, formatStatus: 'current' }
+      const snapshot = { header, revision: `${stats.ino}:${stats.mtimeMs}:${stats.size}`, sizeBytes: stats.size,
+        eventCount: (goals.get(id) ?? []).length }
+      if (!options.publicRuntime) Object.assign(snapshot, { location, formatStatus: 'current' })
+      return snapshot
     },
     async list() { return (await Promise.all([...headers.keys()].map(id => this.stat(id)))).filter(Boolean) },
     async open(id, mode) {
@@ -80,7 +84,7 @@ async function fixture(t, options = {}) {
         locks.add(id)
       }
       return {
-        read: async () => ({ events: goals.get(id) ?? [] }),
+        read: async (offset = 0, length) => ({ events: (goals.get(id) ?? []).slice(offset, length === undefined ? undefined : offset + length) }),
         close: async () => { if (mode === 'write') locks.delete(id) },
       }
     },
@@ -191,17 +195,40 @@ test('cleanup preserves a foreign file, scheduled sessions and related sessions'
   assert.equal(f.registry.archivedSessionIds.length, 6)
 })
 
-test('an unavailable backend disables erasure and preserves the archive guard', async t => {
+test('an alternative persistence backend supports archive but disables erasure', async t => {
   const f = await fixture(t, { backend: 'different-backend' })
   await f.add('ordinary')
   assert.equal(f.runtime.deleteAvailable, false)
-  assert.equal(await f.runtime.archive('ordinary', cutoff), null)
-  await f.registry.archiveSession('ordinary')
+  const archived = await f.runtime.archive('ordinary', cutoff)
+  assert.equal(archived.bytes, 6)
+  assert.ok(Number.isFinite(archived.at))
   assert.equal(await f.runtime.remove('ordinary', () => true), null)
+  assert.deepEqual(f.registry.archivedSessionIds, ['ordinary'])
   f.live.set('live-only', { header: { id: 'live-only' } })
   const rows = await f.runtime.list()
   assert.equal(rows.length, 2)
   assert.deepEqual(rows[1], { id: 'live-only', updatedAt: null, archived: false, protected: true, deletable: false })
+})
+
+test('the 0.3 persistence contract supports archive checks without private storage paths', async t => {
+  const f = await fixture(t, { version: '0.3.0-rc.1', publicRuntime: true })
+  const path = await f.add('ordinary')
+  f.goals.set('ordinary', [{ type: 'session/test', time: +old }])
+  delete f.persistence.locate
+  delete f.persistence.root
+  delete f.registry.enqueueOperation
+  delete f.registry.requireState
+  delete f.registry.setState
+
+  const [listed] = await f.runtime.list()
+  assert.equal(listed.updatedAt, +old)
+  assert.equal(listed.protected, false)
+  assert.equal(listed.deletable, false)
+  assert.equal(f.runtime.deleteAvailable, false)
+  const result = await f.runtime.archive('ordinary', cutoff)
+  assert.equal(result.bytes, 6)
+  assert.deepEqual(f.registry.archivedSessionIds, ['ordinary'])
+  await access(path)
 })
 
 test('the current Profile install manifest gates permanent deletion and continuity', async t => {

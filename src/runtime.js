@@ -75,13 +75,30 @@ async function inspectedFiles(persistence, snapshot) {
   }
 }
 
+async function lastEventTime(persistence, snapshot) {
+  const eventCount = snapshot.eventCount;
+  if (eventCount === 0) return null;
+  const tailOffset = Number.isSafeInteger(eventCount) && eventCount > 0 ? eventCount - 1 : null;
+  const handle = await persistence.open(snapshot.header.id, 'read');
+  try {
+    const { events } = tailOffset === null ? await handle.read() : await handle.read(tailOffset, 1);
+    let latest = null;
+    for (const event of events) {
+      if (Number.isFinite(event.time)) latest = Math.max(latest ?? event.time, event.time);
+    }
+    return latest;
+  } finally {
+    await handle.close();
+  }
+}
+
 export function createRuntime(ctx, options = {}) {
   const registry = ctx.get('workspaceRegistry')
   const persistence = ctx.get('sessionPersistence')
   const supportedRuntime = (options.version ?? installedVersion(ctx)) === supportedVersion
   const platform = options.platform ?? process.platform
   const nativeQueue = supportedRuntime && typeof registry?.enqueueOperation === 'function'
-  const jsonl = persistence?.name === 'session-persistence-jsonl'
+  const jsonl = supportedRuntime && persistence?.name === 'session-persistence-jsonl'
     && typeof persistence.locate === 'function'
     && typeof persistence.root === 'string'
     && isAbsolute(persistence.root)
@@ -126,13 +143,21 @@ export function createRuntime(ctx, options = {}) {
 
   async function currentRecord(snapshot, archived, protectedIds, schedules, strict = false) {
     const { header } = snapshot
-    let updatedAt = null
+    let updatedAt = Number.isFinite(header.createdAt) ? header.createdAt : null
     let sizeBytes = snapshot.sizeBytes
     let inspected = null
+    let activityReadable = true
+    try {
+      const eventTime = await lastEventTime(persistence, snapshot)
+      if (eventTime !== null) updatedAt = Math.max(updatedAt ?? eventTime, eventTime)
+    } catch (error) {
+      activityReadable = false
+      if (strict) throw error
+    }
     if (jsonl && snapshot.location?.kind === 'jsonl') {
       try {
         const info = await lstat(snapshot.location.path)
-        if (info.isFile()) updatedAt = Math.max(info.mtimeMs, header.createdAt)
+        if (info.isFile()) updatedAt = Math.max(updatedAt ?? info.mtimeMs, info.mtimeMs)
         inspected = await inspectedFiles(persistence, snapshot)
         if (inspected) sizeBytes = inspected.bytes
       } catch (error) {
@@ -142,7 +167,7 @@ export function createRuntime(ctx, options = {}) {
     return {
       id: header.id, updatedAt, archived: archived.has(header.id), sizeBytes,
       protected: immediatelyProtected(header.id) || protectedIds.has(header.id) || schedules.has(header.id)
-        || updatedAt === null || !Number.isFinite(updatedAt),
+        || !activityReadable || updatedAt === null || !Number.isFinite(updatedAt),
       deletable: Boolean(deleteAvailable && inspected),
     }
   }
