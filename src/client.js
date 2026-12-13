@@ -7,7 +7,9 @@ window.__ModuleLoader__.load({
     const configSlot = 'plugins.bundle.config';
     const messages = {
       zh: {
-        storage: '对话总占用', storageHelp: '未归档和已归档的对话记录，不含附件与缓存。',
+        storage: '对话总占用', storageHelp: '按存储后端提供的会话记录大小统计，不含附件与缓存。', activityPending: '正在后台核对对话活动时间；核对完成前不会自动判断闲置。',
+        activityError: '暂时未能核对对话活动时间。清扫器会稍后重试。', retryActivity: '重试核对',
+        activityRetrying: '正在重试核对对话活动时间。', activityComplete: '对话活动时间核对完成。',
         unmeasured: '另有 {count} 条对话未能测量。', activity: '近 7 天清扫记录',
         range: '{first} 至 {last}', summary: '近 7 天合计', daily: '每日清扫体积',
         archived: '归档', deleted: '删除', today: '今天', todayDate: '{date}（今天）',
@@ -38,7 +40,9 @@ window.__ModuleLoader__.load({
         permanent: '永久删除后无法恢复。', cancel: '取消', enableSave: '启用并保存', shortenSave: '缩短并保存',
       },
       en: {
-        storage: 'Conversation storage', storageHelp: 'Active and archived conversation logs, excluding attachments and caches.',
+        storage: 'Conversation storage', storageHelp: 'Based on session sizes reported by the storage backend; excludes attachments and caches.', activityPending: 'Checking conversation activity in the background; idle status will be available when the check finishes.',
+        activityError: 'Conversation activity could not be checked yet. Sweeper will try again later.', retryActivity: 'Retry activity check',
+        activityRetrying: 'Retrying the conversation activity check.', activityComplete: 'Conversation activity check complete.',
         unmeasured: '{count} conversations could not be measured.', activity: 'Cleanup over the past 7 days',
         range: '{first} to {last}', summary: 'Seven-day totals', daily: 'Daily cleanup volume',
         archived: 'Archived', deleted: 'Deleted', today: 'Today', todayDate: '{date} (today)',
@@ -204,15 +208,20 @@ window.__ModuleLoader__.load({
     function isSnapshot(value) {
       const config = value?.config;
       if (!config || typeof config.archiveOn !== 'boolean' || typeof config.deleteOn !== 'boolean' ||
-          !validDays(config.archiveDays) || !validDays(config.deleteDays) || !measured(value.totalBytes) ||
-          !measured(value.unmeasured) || !measured(value.sessionCount) || value.unmeasured > value.sessionCount ||
-          typeof value.deleteAvailable !== 'boolean' || !Array.isArray(value.days) || value.days.length !== 7) return false;
+           !validDays(config.archiveDays) || !validDays(config.deleteDays) || !measured(value.totalBytes) ||
+           !measured(value.unmeasured) || !measured(value.sessionCount) || value.unmeasured > value.sessionCount ||
+           typeof value.deleteAvailable !== 'boolean' || typeof value.activityPending !== 'boolean' ||
+           typeof value.activityError !== 'boolean' ||
+           (value.archiveEligible !== null && !measured(value.archiveEligible)) ||
+           (value.deleteEligible !== null && !measured(value.deleteEligible)) ||
+           !Array.isArray(value.days) || value.days.length !== 7) return false;
       return value.days.every((day, index) => day && typeof day.date === 'string' && validDate(day.date) &&
         measured(day.archiveBytes) && measured(day.deleteBytes) && (index === 0 || day.date > value.days[index - 1].date));
     }
 
-    async function readSnapshot(signal, payload) {
-      const response = await fetch('./api/dsh-sweeper/settings', {
+    async function readSnapshot(signal, { payload, retryActivity = false } = {}) {
+      const query = retryActivity ? '?retryActivity=1' : '';
+      const response = await fetch(`./api/dsh-sweeper/settings${query}`, {
         cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal,
         ...(payload ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : {}),
       });
@@ -369,18 +378,32 @@ window.__ModuleLoader__.load({
       const [validate, setValidate] = React.useState(false);
       const [busy, setBusy] = React.useState(true);
       const inFlight = React.useRef(null);
+      const pollInFlight = React.useRef(null);
+      const retryRequested = React.useRef(false);
+      const unconfirmedSave = React.useRef(null);
+      const activityStatusNode = React.useRef(null);
+      const focusStatusAfterRetry = React.useRef(false);
+      const [activityStatus, setActivityStatus] = React.useState('checking');
+      const [activityPollKey, setActivityPollKey] = React.useState(0);
+      const draftRef = React.useRef(draft);
+      draftRef.current = draft;
       const ruleHeading = React.useId();
       const locale = document.documentElement.lang || 'en';
 
       function accept(next, key) {
+        unconfirmedSave.current = null;
         setSnapshot(next);
         setDraft(toDraft(next.config));
         setValidate(false);
         setStatus(key);
+        setActivityStatus(next.activityPending ? (next.activityError ? 'error' : 'checking') : 'complete');
+        if (!next.activityPending) retryRequested.current = false;
+        setActivityPollKey((value) => value + 1);
       }
 
       async function load() {
         if (inFlight.current) return;
+        pollInFlight.current?.abort();
         const controller = new AbortController();
         inFlight.current = controller;
         setBusy(true);
@@ -393,6 +416,7 @@ window.__ModuleLoader__.load({
         } finally {
           if (inFlight.current === controller) inFlight.current = null;
           if (!controller.signal.aborted) setBusy(false);
+          if (snapshot?.activityPending) setActivityPollKey((value) => value + 1);
         }
       }
 
@@ -404,16 +428,89 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
+      React.useEffect(() => {
+        if (!snapshot?.activityPending) return undefined;
+        let stopped = false;
+        let timer;
+        let delay = activityPollKey ? 0 : 3000;
+        const poll = (wait = delay) => {
+          timer = setTimeout(async () => {
+            if (stopped) return;
+            if (inFlight.current || pollInFlight.current) {
+              poll(250);
+              return;
+            }
+            const controller = new AbortController();
+            pollInFlight.current = controller;
+            const retryActivity = retryRequested.current;
+            retryRequested.current = false;
+            let pending = true;
+            try {
+              const next = await readSnapshot(controller.signal, { retryActivity });
+              if (!controller.signal.aborted) {
+                let configToKeep = snapshot?.config ?? next.config;
+                const uncertain = unconfirmedSave.current;
+                if (uncertain) {
+                  unconfirmedSave.current = null;
+                  if (sameConfig(next.config, uncertain.config)) {
+                    accept(next, 'saved');
+                    configToKeep = next.config;
+                  } else if (sameConfig(next.config, uncertain.baseConfig)) {
+                    setStatus('saveFailed');
+                  } else {
+                    setStatus('conflict');
+                  }
+                } else if (snapshot && !sameConfig(snapshot.config, next.config)) {
+                  const currentDraft = draftRef.current;
+                  const dirty = currentDraft && !sameConfig(snapshot.config, normalizeDraft(currentDraft, snapshot.config));
+                  if (dirty) setStatus('conflict');
+                  else {
+                    setDraft(toDraft(next.config));
+                    setStatus('ready');
+                    configToKeep = next.config;
+                  }
+                }
+                setSnapshot((current) => current ? { ...next, config: configToKeep } : next);
+                pending = next.activityPending;
+                setActivityStatus(next.activityPending ? (next.activityError ? 'error' : 'checking') : 'complete');
+                delay = next.activityError ? Math.min(delay ? delay * 2 : 6000, 60_000) : 3000;
+              }
+            } catch {
+              pending = true;
+              delay = Math.min(delay ? delay * 2 : 6000, 60_000);
+              if (!controller.signal.aborted) setActivityStatus('error');
+            } finally {
+              if (pollInFlight.current === controller) pollInFlight.current = null;
+              if (!stopped && !controller.signal.aborted && pending) poll(delay);
+            }
+          }, wait);
+        };
+        poll(delay);
+        return () => {
+          stopped = true;
+          clearTimeout(timer);
+          pollInFlight.current?.abort();
+        };
+      }, [snapshot?.activityPending, activityPollKey]);
+
+      React.useEffect(() => {
+        if (['retrying', 'complete'].includes(activityStatus) && focusStatusAfterRetry.current) {
+          focusStatusAfterRetry.current = false;
+          activityStatusNode.current?.focus();
+        }
+      }, [activityStatus]);
+
       async function save(payload) {
         if (inFlight.current) return;
+        pollInFlight.current?.abort();
         setPending(null);
         const controller = new AbortController();
         inFlight.current = controller;
         setBusy(true);
         setStatus('saving');
+        let saved;
         try {
-          const next = await readSnapshot(controller.signal, payload);
-          if (!controller.signal.aborted) accept(next, 'saved');
+          saved = await readSnapshot(controller.signal, { payload });
         } catch (error) {
           if (controller.signal.aborted) return;
           if (error.code === 'deletion-unavailable') {
@@ -433,16 +530,24 @@ window.__ModuleLoader__.load({
             try {
               const next = await readSnapshot(controller.signal);
               if (!controller.signal.aborted) {
-                if (sameConfig(next.config, payload.config)) accept(next, 'saved');
+                if (sameConfig(next.config, payload.config)) saved = next;
                 else setStatus(sameConfig(next.config, payload.baseConfig) ? 'saveFailed' : 'conflict');
+                unconfirmedSave.current = null;
               }
             } catch {
-              if (!controller.signal.aborted) setStatus('unconfirmed');
+              if (!controller.signal.aborted) {
+                unconfirmedSave.current = payload;
+                setStatus('unconfirmed');
+              }
             }
           }
         } finally {
           if (inFlight.current === controller) inFlight.current = null;
-          if (!controller.signal.aborted) setBusy(false);
+          if (!controller.signal.aborted) {
+            if (saved) accept(saved, 'saved');
+            else if (snapshot?.activityPending) setActivityPollKey((value) => value + 1);
+            setBusy(false);
+          }
         }
       }
 
@@ -472,6 +577,9 @@ window.__ModuleLoader__.load({
       const changed = snapshot && draft && !sameConfig(snapshot.config, normalizeDraft(draft, snapshot.config));
       const errorStatus = ['saveFailed', 'conflict', 'unconfirmed', 'loadFailed', 'deletionSaveUnavailable', 'confirmationRequired', 'invalidSettings'].includes(status);
       const statusText = status === '' || status === 'ready' ? (changed ? 'dirty' : 'ready') : status;
+      const activityText = {
+        checking: 'activityPending', error: 'activityError', retrying: 'activityRetrying', complete: 'activityComplete',
+      }[activityStatus];
       const total = snapshot && (snapshot.sessionCount === 0 || snapshot.unmeasured < snapshot.sessionCount) ? byteParts(snapshot.totalBytes, locale) : null;
       const statusRow = (showSave) => h('div', { className: 'sweep-actions' },
         h('p', { className: `sweep-small${errorStatus ? ' sweep-error' : ''}`, role: 'status' }, t(statusText)),
@@ -485,6 +593,19 @@ window.__ModuleLoader__.load({
             h('div', null,
               h('h2', null, t('storage')),
               h('p', { className: 'sweep-small' }, t('storageHelp')),
+              h('p', {
+                className: `sweep-small${activityStatus === 'error' ? ' sweep-error' : ''}`,
+                ref: activityStatusNode, tabIndex: -1,
+                role: activityStatus === 'error' ? 'alert' : 'status',
+                'aria-live': activityStatus === 'error' ? 'assertive' : 'polite',
+              }, t(activityText)),
+              snapshot.activityPending && ['error', 'retrying'].includes(activityStatus) && h('div', { className: 'sweep-actions' },
+                h('button', { type: 'button', className: 'sweep-button', disabled: activityStatus === 'retrying', onClick: () => {
+                  retryRequested.current = true;
+                  focusStatusAfterRetry.current = true;
+                  setActivityStatus('retrying');
+                  setActivityPollKey((value) => value + 1);
+                } }, t(activityStatus === 'retrying' ? 'activityRetrying' : 'retryActivity'))),
               snapshot.unmeasured > 0 && h('p', { className: 'sweep-small' }, t('unmeasured', { count: Intl.NumberFormat(locale).format(snapshot.unmeasured) }))),
             h('p', { className: 'sweep-total sweep-num' }, total ? [total[0], ' ', h('span', { key: 'unit' }, total[1])] : '—')),
           h(Activity, { days: snapshot.days, t, locale }),

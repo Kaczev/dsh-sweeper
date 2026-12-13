@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { isDeepStrictEqual } from 'node:util'
 
 const supportedVersion = '0.2.2-rc.5'
+const ACTIVITY_RETRY_DELAY_MS = 3_000
 const generationName = /^session(?:\.v[1-4])?\.jsonl(?:\.zstd)?$/
 const vetoArchive = Symbol('sweeper archive veto')
 
@@ -107,9 +108,43 @@ export function createRuntime(ctx, options = {}) {
     && typeof registry.requireState === 'function' && typeof registry.setState === 'function'
   const candidates = new AsyncLocalStorage()
   const log = ctx.logger
+  // JSONL exposes no activity timestamp; reuse exact scans only for unchanged revisions.
+  const activityCache = new Map()
+  let activityRefresh = null
+  let activityListingPromise = null
+  let activityError = false
+  let activityRetryAfter = 0
+  let closing = false
+  const activeReads = new Set()
 
   function snapshots() {
     return persistence.list()
+  }
+
+  function cachedActivity(snapshot) {
+    const id = snapshot.header.id
+    const entry = activityCache.get(id)
+    if (!entry || entry.revision !== snapshot.revision || entry.identity !== (persistence.identity ?? persistence)) return null
+    activityCache.delete(id)
+    activityCache.set(id, entry)
+    return entry
+  }
+
+  function pruneActivityCache(all) {
+    const visible = new Set(all.map(({ header }) => header.id))
+    for (const id of activityCache.keys()) {
+      if (!visible.has(id)) activityCache.delete(id)
+    }
+  }
+
+  async function activityTime(snapshot) {
+    const cached = cachedActivity(snapshot)
+    if (cached) return cached.value
+    const value = await lastEventTime(persistence, snapshot)
+    const id = snapshot.header.id
+    activityCache.delete(id)
+    activityCache.set(id, { identity: persistence.identity ?? persistence, revision: snapshot.revision, value })
+    return value
   }
 
   function related(all, live) {
@@ -148,7 +183,7 @@ export function createRuntime(ctx, options = {}) {
     let inspected = null
     let activityReadable = true
     try {
-      const eventTime = await lastEventTime(persistence, snapshot)
+      const eventTime = await activityTime(snapshot)
       if (eventTime !== null) updatedAt = Math.max(updatedAt ?? eventTime, eventTime)
     } catch (error) {
       activityReadable = false
@@ -156,8 +191,6 @@ export function createRuntime(ctx, options = {}) {
     }
     if (jsonl && snapshot.location?.kind === 'jsonl') {
       try {
-        const info = await lstat(snapshot.location.path)
-        if (info.isFile()) updatedAt = Math.max(updatedAt ?? info.mtimeMs, info.mtimeMs)
         inspected = await inspectedFiles(persistence, snapshot)
         if (inspected) sizeBytes = inspected.bytes
       } catch (error) {
@@ -172,9 +205,7 @@ export function createRuntime(ctx, options = {}) {
     }
   }
 
-  async function list() {
-    const [all, schedules] = await Promise.all([snapshots(), scheduled()])
-    const live = ctx.get('sessions')?.list() ?? []
+  async function recordsFrom(all, schedules, live) {
     const archived = new Set(registry.archivedSessionIds)
     const protectedIds = related(all, live)
     const seen = new Set(all.map(({ header }) => header.id))
@@ -192,8 +223,87 @@ export function createRuntime(ctx, options = {}) {
     return result
   }
 
+  async function trackRead(operation) {
+    activeReads.add(operation)
+    try {
+      return await operation
+    } finally {
+      activeReads.delete(operation)
+    }
+  }
+
+  async function refreshActivity(listed) {
+    if (closing) throw new Error('Sweeper runtime is closing')
+    if (activityRefresh) return activityRefresh
+    const listing = listed ? Promise.resolve(listed) : snapshots()
+    const promise = (async () => {
+      // Promise.all can reject before its sibling finishes; close must still drain both reads.
+      const [all, schedules] = await Promise.all([trackRead(listing), trackRead(scheduled())])
+      const live = ctx.get('sessions')?.list() ?? []
+      pruneActivityCache(all)
+      const items = await recordsFrom(all, schedules, live)
+      activityError = all.some((snapshot) => cachedActivity(snapshot) === null)
+      activityRetryAfter = activityError ? Date.now() + ACTIVITY_RETRY_DELAY_MS : 0
+      return items
+    })().catch((error) => {
+      activityError = true
+      activityRetryAfter = Date.now() + ACTIVITY_RETRY_DELAY_MS
+      throw error
+    }).finally(() => {
+      if (activityRefresh === promise) {
+        activityRefresh = null
+        activityListingPromise = null
+      }
+    })
+    activityRefresh = promise
+    activityListingPromise = listing
+    return promise
+  }
+
+  async function list() {
+    return refreshActivity()
+  }
+
+  function pendingSummary(all, live) {
+    const archived = new Set(registry.archivedSessionIds)
+    const seen = new Set()
+    const items = all.map(({ header, sizeBytes }) => {
+      seen.add(header.id)
+      return { id: header.id, updatedAt: null, archived: archived.has(header.id), sizeBytes, protected: true, deletable: false }
+    })
+    for (const { header } of live) {
+      if (seen.has(header.id)) continue
+      seen.add(header.id)
+      items.push({ id: header.id, updatedAt: null, archived: archived.has(header.id), protected: true, deletable: false })
+    }
+    return { items, at: Date.now(), activityPending: true, activityError }
+  }
+
+  async function summaryData({ retryActivity = false } = {}) {
+    if (closing) return pendingSummary([], [])
+    const all = await (activityRefresh ? activityListingPromise : snapshots())
+    const live = ctx.get('sessions')?.list() ?? []
+    if (closing) return pendingSummary(all, live)
+    pruneActivityCache(all)
+    const complete = all.every((snapshot) => cachedActivity(snapshot) !== null)
+    if (complete) return {
+      items: await recordsFrom(all, await scheduled(), live), at: Date.now(),
+      activityPending: false, activityError: false,
+    }
+
+    // Return storage totals immediately; activity-dependent counts stay unknown until the sweep fills the cache.
+    if (!closing && (retryActivity || Date.now() >= activityRetryAfter)) {
+      void refreshActivity(all).catch((error) => log.warn('Sweeper activity scan failed', error))
+    }
+    return pendingSummary(all, live)
+  }
+
+  function summary(options) {
+    return trackRead(summaryData(options))
+  }
+
   async function verify(id) {
-    const [all, schedules] = await Promise.all([snapshots(), scheduled()])
+    const [all, schedules] = await Promise.all([trackRead(snapshots()), trackRead(scheduled())])
     const snapshot = all.find(value => value.header.id === id)
     if (!snapshot) return null
     const live = ctx.get('sessions')?.list() ?? []
@@ -279,6 +389,11 @@ export function createRuntime(ctx, options = {}) {
     return nativeQueue ? registry.enqueueOperation(read) : read()
   }
 
+  async function close() {
+    closing = true
+    await Promise.allSettled([...activeReads, activityRefresh])
+  }
+
   async function finishRemoval(id) {
     for (const workspace of registry.list()) await workspace.detachSession(id)
     const state = registry.requireState()
@@ -344,5 +459,5 @@ export function createRuntime(ctx, options = {}) {
     })
   }
 
-  return { list, archive, remove, deleteAvailable, withArchived, archiveContinuityToken }
+  return { list, summary, close, archive, remove, deleteAvailable, withArchived, archiveContinuityToken }
 }

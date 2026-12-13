@@ -6,4 +6,5 @@
 - [src/runtime.js](src/runtime.js)：当前 DSH 工作区、会话和本地存储的兼容层。
 - [src/client.js](src/client.js)：插件配置页、统计图和删除确认。
 - [test/sweeper.test.js](test/sweeper.test.js) 与 [test/runtime.test.js](test/runtime.test.js)：截止时刻、设置协议、统计及本地删除保护的测试。
+- [test/client.test.js](test/client.test.js)：设置页手动重试与保存失败后恢复轮询的测试。
 - [docs/design/config-preview.html](docs/design/config-preview.html) 与 [图标](docs/design/sweeper-icon.webp)：获确认的布局和视觉资产；预览是模拟数据，不是运行中的配置页。

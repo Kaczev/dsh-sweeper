@@ -40,7 +40,8 @@ export function settingsRoute(sweeper, request, warn = () => {}) {
         }
         await sweeper.save(body);
       }
-      return json(await sweeper.snapshot());
+      const retryActivity = request.method === 'GET' && new URL(request.url).searchParams.get('retryActivity') === '1';
+      return json(await sweeper.snapshot({ retryActivity }));
     } catch (error) {
       if (error instanceof SettingsError) return json({ error: error.code }, error.status);
       warn('Sweeper settings request failed', error);

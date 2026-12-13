@@ -169,3 +169,24 @@ test('HTTP settings require a current base and explicit confirmation for deletio
   assert.deepEqual(await post({ baseConfig: enabled, config: config() }, { 'content-type': 'application/json', 'sec-fetch-site': 'cross-site' }), [400, { error: 'invalid-settings' }]);
   assert.equal((await post({ baseConfig: enabled, config: config() }))[0], 200);
 });
+
+test('settings load from lightweight metadata while the history scan is pending', async () => {
+  const f = fixture();
+  f.add('cold');
+  const sweeper = f.boot();
+  f.runtime.list = async () => { throw new Error('the settings route must not wait for history'); };
+  f.runtime.summary = async () => ({
+    items: [{ id: 'cold', sizeBytes: 16, archived: false, protected: true, deletable: false }],
+    at: epoch, activityPending: true,
+  });
+
+  const response = await settingsRoute(sweeper, new Request('http://localhost/api/dsh-sweeper/settings'));
+  assert.equal(response.status, 200);
+  const snapshot = await response.json();
+  assert.deepEqual(snapshot.config, config());
+  assert.equal(snapshot.totalBytes, 16);
+  assert.equal(snapshot.sessionCount, 1);
+  assert.equal(snapshot.activityPending, true);
+  assert.equal(snapshot.archiveEligible, null);
+  assert.equal(snapshot.deleteEligible, null);
+});

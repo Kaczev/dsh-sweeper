@@ -203,10 +203,12 @@ export function createSweeper(runtime, global, { now = Date.now, warn = () => {}
     return scan ?? Promise.resolve();
   }
 
-  async function snapshot() {
-    const sample = await rows();
+  async function snapshot({ retryActivity = false } = {}) {
+    const sample = typeof runtime.summary === 'function' ? await runtime.summary({ retryActivity }) : await rows();
     const stamp = now();
     const config = { ...state.config };
+    const activityPending = sample.activityPending === true;
+    const activityError = sample.activityError === true;
     let totalBytes = 0;
     let unmeasured = 0;
     let archiveEligible = 0;
@@ -215,16 +217,18 @@ export function createSweeper(runtime, global, { now = Date.now, warn = () => {}
     for (const row of sample.items) {
       if (measured(row.sizeBytes)) totalBytes = addBytes(totalBytes, row.sizeBytes);
       else unmeasured += 1;
-      if (archiveReady(row, config, stamp)) archiveEligible += 1;
+      if (!activityPending && archiveReady(row, config, stamp)) archiveEligible += 1;
       if (row.archived) {
         const clock = clockFor(state, row.id);
         if (!clock || clock.source === 'observed') legacyObserved += 1;
-        if (!needsObservation && !clockFault && row.deletable && !row.protected && deleteReady(clock, config, stamp)) deleteEligible += 1;
+        if (!activityPending && !needsObservation && !clockFault && row.deletable && !row.protected && deleteReady(clock, config, stamp)) deleteEligible += 1;
       }
     }
     return {
-      config, totalBytes, unmeasured, sessionCount: sample.items.length, archiveEligible,
-      deleteEligible, legacyObserved, deleteAvailable: runtime.deleteAvailable,
+      config, totalBytes, unmeasured, sessionCount: sample.items.length,
+      archiveEligible: activityPending ? null : archiveEligible,
+      deleteEligible: activityPending ? null : deleteEligible,
+      activityPending, activityError, legacyObserved, deleteAvailable: runtime.deleteAvailable,
       days: chartDays(state.buckets, stamp), statsMeasuredAt: new Date(sample.at).toISOString(),
       lastRunAt: state.lastRunAt === null ? null : new Date(state.lastRunAt).toISOString(),
       error: clockFault ? 'sweep-failed' : lastError,
@@ -253,6 +257,7 @@ export function createSweeper(runtime, global, { now = Date.now, warn = () => {}
     stop = true;
     await scan;
     await mutationTail;
+    await runtime.close?.();
   }
 
   return { archived, unarchiving, snapshot, save, tick, close, invalidate };

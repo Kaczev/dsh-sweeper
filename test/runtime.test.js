@@ -3,7 +3,10 @@ import { access, lstat, mkdir, mkdtemp, rename, rm, utimes, writeFile } from 'no
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { settingsRoute } from '../src/host.js'
+import { initialState } from '../src/policy.js'
 import { createRuntime } from '../src/runtime.js'
+import { createSweeper } from '../src/sweeper.js'
 
 const old = new Date('2020-01-01T00:00:00Z')
 const cutoff = Date.parse('2021-01-01T00:00:00Z')
@@ -24,6 +27,8 @@ async function fixture(t, options = {}) {
   const detached = []
   const emitted = []
   const middleware = new Map()
+  const reads = []
+  let listCalls = 0
   let tail = Promise.resolve()
   let sequence = 0
   let state = { initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] }
@@ -72,19 +77,28 @@ async function fixture(t, options = {}) {
         if (error.code !== 'ENOENT') throw error
       })
       if (!stats) return undefined
-      const snapshot = { header, revision: `${stats.ino}:${stats.mtimeMs}:${stats.size}`, sizeBytes: stats.size,
-        eventCount: (goals.get(id) ?? []).length }
+      const snapshot = { header, revision: `${stats.ino}:${stats.mtimeMs}:${stats.size}`, sizeBytes: stats.size }
+      if (!options.omitEventCount) snapshot.eventCount = (goals.get(id) ?? []).length
       if (!options.publicRuntime) Object.assign(snapshot, { location, formatStatus: 'current' })
       return snapshot
     },
-    async list() { return (await Promise.all([...headers.keys()].map(id => this.stat(id)))).filter(Boolean) },
+    async list() {
+      listCalls += 1
+      await options.listGate?.()
+      return (await Promise.all([...headers.keys()].map(id => this.stat(id)))).filter(Boolean)
+    },
     async open(id, mode) {
       if (mode === 'write') {
         if (locks.has(id)) throw Object.assign(new Error('held'), { name: 'SessionAlreadyOwnedError' })
         locks.add(id)
       }
       return {
-        read: async (offset = 0, length) => ({ events: (goals.get(id) ?? []).slice(offset, length === undefined ? undefined : offset + length) }),
+        read: async (...args) => {
+          reads.push({ id, args })
+          await options.readGate?.(id)
+          const [offset = 0, length] = args
+          return { events: (goals.get(id) ?? []).slice(offset, length === undefined ? undefined : offset + length) }
+        },
         close: async () => { if (mode === 'write') locks.delete(id) },
       }
     },
@@ -95,7 +109,10 @@ async function fixture(t, options = {}) {
     storageDomain: { get: name => name === 'workspace' ? { unit } : undefined },
     profileContext: options.profileManifest ? { installAnchor: join(domain, 'package.json') } : undefined,
     sessions: { list: () => [...live.values()], get: id => live.get(id) },
-    schedule: { catalog: () => schedules },
+    schedule: { catalog: () => {
+      if (options.scheduleFailure?.()) throw new Error('schedule catalog unavailable')
+      return schedules
+    } },
   }
   const runtime = createRuntime({
     get: name => services[name],
@@ -116,7 +133,7 @@ async function fixture(t, options = {}) {
     headers.set(id, header)
     return path
   }
-  return { runtime, registry, persistence, add, live, goals, locks, activity, schedules, detached, emitted, globalPath }
+  return { runtime, registry, persistence, add, live, goals, locks, activity, schedules, detached, emitted, globalPath, reads, listCalls: () => listCalls }
 }
 
 const goal = phase => [{ type: 'goal/change', data: { kind: 'goal/change', version: 1, operation: 'set', goal: { phase } } }]
@@ -229,6 +246,244 @@ test('the 0.3 persistence contract supports archive checks without private stora
   assert.equal(result.bytes, 6)
   assert.deepEqual(f.registry.archivedSessionIds, ['ordinary'])
   await access(path)
+})
+
+test('JSONL snapshots without eventCount scan once and cache activity by revision', async t => {
+  const f = await fixture(t, { version: '0.3.0-rc.1', omitEventCount: true })
+  const path = await f.add('uncounted')
+  f.goals.set('uncounted', [
+    { type: 'session/test', time: +old + 5 },
+    { type: 'session/test', time: +old + 2 },
+  ])
+
+  const [first] = await f.runtime.list()
+  assert.equal(first.updatedAt, +old + 5)
+  assert.deepEqual(f.reads, [{ id: 'uncounted', args: [] }])
+
+  await f.runtime.list()
+  assert.equal(f.reads.length, 1)
+
+  await writeFile(path, 'sample-with-a-new-revision')
+  f.goals.set('uncounted', [{ type: 'session/test', time: +old + 10 }])
+  const [changed] = await f.runtime.list()
+  assert.equal(changed.updatedAt, +old + 10)
+  assert.equal(f.reads.length, 2)
+})
+
+test('session file modification time never replaces the exact event time', async t => {
+  const f = await fixture(t, { version: '0.3.0-rc.1', omitEventCount: true })
+  const path = await f.add('event-clock')
+  const eventTime = +old + 5
+  const futureFileTime = eventTime + 365 * 24 * 60 * 60 * 1000
+  f.goals.set('event-clock', [{ type: 'session/test', time: eventTime }])
+  await utimes(path, new Date(futureFileTime), new Date(futureFileTime))
+
+  const [row] = await f.runtime.list()
+  assert.equal(row.updatedAt, eventTime)
+})
+
+test('runtime summary returns storage metadata while activity scanning is cold', async t => {
+  const f = await fixture(t, { version: '0.3.0-rc.1', omitEventCount: true })
+  await f.add('uncounted')
+  f.goals.set('uncounted', [{ type: 'session/test', time: +old + 5 }])
+
+  const cold = await f.runtime.summary()
+  assert.equal(cold.activityPending, true)
+  assert.equal(cold.items[0].sizeBytes, 6)
+  assert.equal(cold.items[0].protected, true)
+  assert.deepEqual(f.reads, [])
+
+  await f.runtime.list()
+  const warm = await f.runtime.summary()
+  assert.equal(warm.activityPending, false)
+  assert.equal(warm.activityError, false)
+  assert.equal(warm.items[0].updatedAt, +old + 5)
+  assert.equal(f.reads.length, 1)
+})
+
+test('cold settings summary resolves before an incomplete history read', async t => {
+  let signalRead
+  let releaseRead
+  const readStarted = new Promise(resolve => { signalRead = resolve })
+  const readGate = new Promise(resolve => { releaseRead = resolve })
+  const f = await fixture(t, {
+    version: '0.3.0-rc.1', omitEventCount: true,
+    readGate: async () => { signalRead(); await readGate },
+  })
+  await f.add('slow-history')
+  f.goals.set('slow-history', [{ type: 'session/test', time: +old + 5 }])
+
+  const snapshot = await f.runtime.summary()
+  assert.equal(snapshot.activityPending, true)
+  assert.equal(snapshot.items[0].sizeBytes, 6)
+  await readStarted
+  const overlapping = await f.runtime.summary()
+  assert.equal(overlapping.activityPending, true)
+  assert.equal(f.listCalls(), 1)
+
+  let closed = false
+  const closing = f.runtime.close().then(() => { closed = true })
+  await Promise.resolve()
+  assert.equal(closed, false)
+  releaseRead()
+  await closing
+  assert.equal(closed, true)
+})
+
+test('close waits for a summary metadata listing and prevents a post-close scan', async t => {
+  let signalList
+  let releaseList
+  const listStarted = new Promise(resolve => { signalList = resolve })
+  const listGate = new Promise(resolve => { releaseList = resolve })
+  const f = await fixture(t, {
+    version: '0.3.0-rc.1', omitEventCount: true,
+    listGate: async () => { signalList(); await listGate },
+  })
+  await f.add('closing-session')
+  const pendingSummary = f.runtime.summary()
+  await listStarted
+
+  let closed = false
+  const closing = f.runtime.close().then(() => { closed = true })
+  await Promise.resolve()
+  assert.equal(closed, false)
+  releaseList()
+  const snapshot = await pendingSummary
+  await closing
+  assert.equal(snapshot.activityPending, true)
+  assert.deepEqual(f.reads, [])
+  assert.equal(closed, true)
+})
+
+test('close waits for a pending storage listing after the schedule lookup fails', async t => {
+  const gate = Promise.withResolvers()
+  const f = await fixture(t, {
+    listGate: () => gate.promise,
+    scheduleFailure: () => true,
+  })
+  await assert.rejects(f.runtime.list(), /schedule catalog unavailable/)
+  assert.equal(f.listCalls(), 1)
+  let closed = false
+  const closing = f.runtime.close().then(() => { closed = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed, false)
+  gate.resolve()
+  await closing
+  assert.equal(closed, true)
+  assert.deepEqual(f.reads, [])
+})
+
+test('close waits for a pending archive verification listing after schedule failure', async t => {
+  let signalList
+  let releaseList
+  const listStarted = new Promise(resolve => { signalList = resolve })
+  const listGate = new Promise(resolve => { releaseList = resolve })
+  const f = await fixture(t, {
+    listGate: async () => { signalList(); await listGate },
+    scheduleFailure: () => true,
+  })
+  await f.add('archive-check')
+
+  const archiving = f.runtime.archive('archive-check', cutoff)
+  await listStarted
+  await assert.rejects(archiving, /schedule catalog unavailable/)
+  assert.equal(f.listCalls(), 1)
+
+  let closed = false
+  const closing = f.runtime.close().then(() => { closed = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed, false)
+  releaseList()
+  await closing
+  assert.equal(closed, true)
+})
+
+test('failed activity reads remain safely protected and are reported by the quick summary', async t => {
+  const f = await fixture(t, {
+    version: '0.3.0-rc.1', omitEventCount: true,
+    readGate: async () => { throw new Error('unreadable history') },
+  })
+  await f.add('unreadable')
+
+  const cold = await f.runtime.summary()
+  assert.equal(cold.activityPending, true)
+  assert.equal(cold.activityError, false)
+  const [row] = await f.runtime.list()
+  assert.equal(row.protected, true)
+
+  const retry = await f.runtime.summary()
+  assert.equal(retry.activityPending, true)
+  assert.equal(retry.activityError, true)
+})
+
+test('explicit settings retry bypasses the cooldown once and joins an ongoing scan', async t => {
+  t.mock.method(Date, 'now', () => cutoff)
+  const gate = Promise.withResolvers()
+  const f = await fixture(t, {
+    version: '0.3.0-rc.1', omitEventCount: true,
+    readGate: async () => {
+      if (f.reads.length === 1) throw new Error('temporarily unreadable')
+      await gate.promise
+    },
+  })
+  await f.add('retry-session')
+  const sweeper = createSweeper(f.runtime, { get: initialState })
+  async function get(query = '') {
+    const response = await settingsRoute(sweeper, new Request(`http://localhost/api/dsh-sweeper/settings${query}`))
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+
+  await f.runtime.list()
+  assert.equal((await get()).activityError, true)
+  assert.equal(f.reads.length, 1)
+  assert.equal((await get('?retryActivity=1')).activityPending, true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.reads.length, 2)
+  assert.equal((await get('?retryActivity=1')).activityPending, true)
+  assert.equal(f.reads.length, 2)
+  gate.resolve()
+  await f.runtime.list()
+  const recovered = await get()
+  assert.equal(recovered.activityPending, false)
+  assert.equal(recovered.activityError, false)
+  assert.equal(f.reads.length, 2)
+  await sweeper.close()
+})
+
+test('background schedule failures surface an activity error and clear after recovery', async t => {
+  let scheduleFails = true
+  const f = await fixture(t, {
+    version: '0.3.0-rc.1', omitEventCount: true,
+    scheduleFailure: () => scheduleFails,
+  })
+  await f.add('retry-session')
+  f.goals.set('retry-session', [{ type: 'session/test', time: +old + 5 }])
+
+  const cold = await f.runtime.summary()
+  assert.equal(cold.activityPending, true)
+  await assert.rejects(f.runtime.list(), /schedule catalog unavailable/)
+  const failed = await f.runtime.summary()
+  assert.equal(failed.activityPending, true)
+  assert.equal(failed.activityError, true)
+
+  scheduleFails = false
+  const rows = await f.runtime.list()
+  assert.equal(rows[0].updatedAt, +old + 5)
+  const recovered = await f.runtime.summary()
+  assert.equal(recovered.activityPending, false)
+  assert.equal(recovered.activityError, false)
+})
+
+test('backends without eventCount or a JSONL location retain the exact-read fallback', async t => {
+  const f = await fixture(t, { backend: 'different-backend', publicRuntime: true, omitEventCount: true })
+  await f.add('uncounted')
+  const eventTime = cutoff + 1
+  f.goals.set('uncounted', [{ type: 'session/test', time: eventTime }])
+
+  const [row] = await f.runtime.list()
+  assert.equal(row.updatedAt, eventTime)
+  assert.deepEqual(f.reads, [{ id: 'uncounted', args: [] }])
 })
 
 test('the current Profile install manifest gates permanent deletion and continuity', async t => {
