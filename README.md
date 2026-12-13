@@ -4,7 +4,7 @@
 
 ## 安装
 
-此版本适用于 Windows 上的 DeepSeek Harness 0.2.2-rc.5。打开 DSH 的「插件 → 添加插件」，输入 `@kaczev/dsh-sweeper` 并安装。启用后，打开「插件 → 对话清扫 → 配置」。
+此版本适用于 Windows 上的 DeepSeek Harness 0.3.0-rc.1 及以后版本，不设版本上限。打开 DSH 的「插件 → 添加插件」，输入 `@kaczev/dsh-sweeper` 并安装。启用后，打开「插件 → 对话清扫 → 配置」。
 
 ## 使用
 

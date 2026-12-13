@@ -1,11 +1,11 @@
 {
   "name": "@kaczev/dsh-sweeper",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Archive idle DeepSeek Harness conversations and expire archived conversation logs.",
   "license": "MIT",
   "type": "module",
   "repository": { "type": "git", "url": "git+https://github.com/Kaczev/dsh-sweeper.git" },
-  "engines": { "dsh": "0.2.2-rc.5" },
+  "engines": { "dsh": ">=0.3.0-rc.1" },
   "exports": {
     ".": "./src/host.js",
     "./client": "./src/client.js",
