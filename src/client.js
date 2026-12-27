@@ -564,7 +564,7 @@ window.__ModuleLoader__.load({
         setValidate(true);
         const invalid = ['archive', 'delete'].some((rule) => config[rule + 'On'] && !validDays(config[rule + 'Days']));
         if (invalid || sameConfig(config, snapshot.config)) return;
-        if (config.deleteOn && !snapshot.deleteAvailable) {
+        if (config.deleteOn && !snapshot.deleteAvailable && (!snapshot.config.deleteOn || config.deleteDays !== snapshot.config.deleteDays)) {
           setStatus('deletionSaveUnavailable');
           return;
         }

@@ -246,7 +246,9 @@ export function createSweeper(runtime, global, { now = Date.now, warn = () => {}
     }
     await mutate((draft) => {
       if (!sameConfig(draft.config, base)) throw new SettingsError(409, 'conflict');
-      if (config.deleteOn && !runtime.deleteAvailable) throw new SettingsError(409, 'deletion-unavailable');
+      if (config.deleteOn && !runtime.deleteAvailable && (!base.deleteOn || config.deleteDays !== base.deleteDays)) {
+        throw new SettingsError(409, 'deletion-unavailable');
+      }
       if (needsConfirmation(draft.config, config) && body.confirmed !== true) throw new SettingsError(400, 'confirmation-required');
       if (sameConfig(draft.config, config)) return false;
       draft.config = config;

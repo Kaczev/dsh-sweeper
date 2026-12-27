@@ -68,6 +68,7 @@ export async function apply(ctx) {
       void sweeper.unarchiving(sessionId).catch((error) => warn('Sweeper archive timestamp reset failed', error));
     });
     ctx.on('api-session/removed', () => sweeper.invalidate());
+    ctx.on('workspace/session-deleted', () => sweeper.invalidate());
     ctx.effect(() => ctx.connection.fetch.register({
       path: settingsPath, methods: ['GET', 'POST'], requestBody: 'buffered',
       fetch: (request) => settingsRoute(sweeper, request, warn),

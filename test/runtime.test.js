@@ -24,8 +24,7 @@ async function fixture(t, options = {}) {
   const locks = new Set()
   const activity = new Set()
   const schedules = []
-  const detached = []
-  const emitted = []
+  const deletions = []
   const middleware = new Map()
   const reads = []
   let listCalls = 0
@@ -35,14 +34,12 @@ async function fixture(t, options = {}) {
 
   async function setState(next) {
     const temp = join(domain, `temp-${sequence++}`)
-    await writeFile(temp, JSON.stringify({ unit: { name: 'workspace', version: 2 }, global: next, tables: {} }))
+    await writeFile(temp, JSON.stringify({ unit: { name: 'workspace', version: 3 }, global: next, tables: {} }))
     await rename(temp, globalPath)
     state = next
   }
   await setState(state)
-  if (options.profileManifest) await writeFile(join(domain, 'package.json'), JSON.stringify(options.profileManifest))
-
-  const unit = { path: globalPath, descriptor: { name: 'workspace', version: 2 } }
+  const unit = { path: globalPath, descriptor: { name: 'workspace', version: 3 } }
   const enqueueRegistryOperation = fn => {
     const task = tail.then(fn)
     tail = task.catch(() => {})
@@ -53,8 +50,15 @@ async function fixture(t, options = {}) {
     get pinnedSessionIds() { return state.pinnedSessionIds },
     requireState: () => state,
     setState,
-    list: () => [{ detachSession: async id => detached.push(id) }],
     enqueueOperation: enqueueRegistryOperation,
+    async deleteSession(id) {
+      if (locks.has(id)) throw Object.assign(new Error('held'), { name: 'SessionAlreadyOwnedError' })
+      assert.equal(locks.size, 0)
+      deletions.push(id)
+      headers.delete(id)
+      await enqueueRegistryOperation(() => setState({ ...state, archivedSessionIds: state.archivedSessionIds.filter(value => value !== id) }))
+      return [id]
+    },
     archiveSession(id) {
       return enqueueRegistryOperation(async () => {
         if (state.archivedSessionIds.includes(id)) return
@@ -67,6 +71,7 @@ async function fixture(t, options = {}) {
   }
   const persistence = {
     root,
+    capabilities: () => ({ delete: options.backend === undefined }),
     name: options.backend ?? 'session-persistence-jsonl',
     locate: ({ id }) => ({ kind: 'jsonl', path: join(root, '_no-cwd', id, 'session.v4.jsonl') }),
     async stat(id) {
@@ -107,22 +112,21 @@ async function fixture(t, options = {}) {
     workspaceRegistry: registry,
     sessionPersistence: persistence,
     storageDomain: { get: name => name === 'workspace' ? { unit } : undefined },
-    profileContext: options.profileManifest ? { installAnchor: join(domain, 'package.json') } : undefined,
     sessions: { list: () => [...live.values()], get: id => live.get(id) },
     schedule: { catalog: () => {
       if (options.scheduleFailure?.()) throw new Error('schedule catalog unavailable')
       return schedules
     } },
   }
+  if (options.version === '0.3.0-rc.1' || options.noDelete) delete registry.deleteSession
+  if (options.noCapabilities) delete persistence.capabilities
   const runtime = createRuntime({
     get: name => services[name],
     on: (name, handler) => middleware.set(name, handler),
     waterfall: (name, payload, fallback) => middleware.get(name)(payload, () =>
       activity.has(payload.sessionId) ? Promise.resolve([{ kind: 'test' }]) : fallback()),
-    emit: (name, value) => emitted.push([name, value]),
     logger: { warn() {} },
-  }, { version: options.profileManifest ? undefined : (options.version ?? '0.2.2-rc.5'),
-    platform: 'win32', protectedSession: id => id === 'primary' })
+  }, { protectedSession: id => id === 'primary' })
 
   async function add(id, extra = {}) {
     const header = { id, createdAt: +old, ...extra }
@@ -133,14 +137,10 @@ async function fixture(t, options = {}) {
     headers.set(id, header)
     return path
   }
-  return { runtime, registry, persistence, add, live, goals, locks, activity, schedules, detached, emitted, globalPath, reads, listCalls: () => listCalls }
+  return { runtime, registry, persistence, add, live, goals, locks, activity, schedules, deletions, globalPath, reads, listCalls: () => listCalls }
 }
 
 const goal = phase => [{ type: 'goal/change', data: { kind: 'goal/change', version: 1, operation: 'set', goal: { phase } } }]
-
-async function missing(path) {
-  await assert.rejects(access(path), { code: 'ENOENT' })
-}
 
 test('archive checks fresh activity and policy inside the native queue', async t => {
   const f = await fixture(t)
@@ -162,14 +162,14 @@ test('archive checks fresh activity and policy inside the native queue', async t
   await access(path)
 })
 
-test('deletion uses a write claim, verifies policy by ID and commits native accounting', async t => {
+test('native deletion verifies policy and leaves files, locks and accounting to the registry', async t => {
   const f = await fixture(t)
   const path = await f.add('ordinary')
   const previous = join(dirname(path), 'session.v3.jsonl')
   await writeFile(previous, 'older')
   await f.registry.archiveSession('ordinary')
   const [record] = await f.runtime.list()
-  assert.equal(record.sizeBytes, 11)
+  assert.equal(record.sizeBytes, 6)
   assert.equal(record.deletable, true)
 
   f.locks.add('ordinary')
@@ -186,10 +186,9 @@ test('deletion uses a write claim, verifies policy by ID and commits native acco
   assert.equal(result.bytes, 11)
   assert.equal(f.locks.size, 0)
   assert.deepEqual(f.registry.archivedSessionIds, [])
-  assert.deepEqual(f.detached, ['ordinary'])
-  assert.deepEqual(f.emitted, [['api-session/removed', 'ordinary']])
-  await missing(path)
-  await missing(previous)
+  assert.deepEqual(f.deletions, ['ordinary'])
+  await access(path)
+  await access(previous)
 })
 
 test('cleanup preserves a foreign file, scheduled sessions and related sessions', async t => {
@@ -486,17 +485,37 @@ test('backends without eventCount or a JSONL location retain the exact-read fall
   assert.deepEqual(f.reads, [{ id: 'uncounted', args: [] }])
 })
 
-test('the current Profile install manifest gates permanent deletion and continuity', async t => {
-  const supported = await fixture(t, { profileManifest: { name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' } })
+test('registry and persistence capabilities gate native deletion, not a specific DSH build', async t => {
+  const supported = await fixture(t, { publicRuntime: true, omitEventCount: true })
   assert.equal(supported.runtime.deleteAvailable, true)
   assert.match((await supported.runtime.withArchived(value => value)).token, /^[a-f0-9]{64}$/)
-  for (const profileManifest of [
-    { name: '@deepseek-ai/dsh', version: '0.2.2-rc.6' },
-    { name: 'another-package', version: '0.2.2-rc.5' },
-  ]) {
-    const unsupported = await fixture(t, { profileManifest })
+  await supported.add('ordinary')
+  await supported.runtime.archive('ordinary', cutoff)
+  assert.equal((await supported.runtime.remove('ordinary', () => true)).bytes, 6)
+  assert.deepEqual(supported.deletions, ['ordinary'])
+  for (const options of [{ noDelete: true }, { noCapabilities: true }]) {
+    const unsupported = await fixture(t, options)
     assert.equal(unsupported.runtime.deleteAvailable, false)
-    assert.equal((await unsupported.runtime.withArchived(value => value)).token, null)
+    assert.equal(await unsupported.runtime.remove('ordinary', () => true), null)
+  }
+})
+
+test('deletion rechecks eligibility after activity and history reads', async t => {
+  for (const change of ['side', 'pin', 'live', 'schedule', 'revision', 'disabled', 'unarchive']) {
+    let enabled = true
+    const f = await fixture(t, { publicRuntime: true, readGate: async id => {
+      if (change === 'side') f.live.set('side', { header: { id: 'side', origin: 'side', parentSession: id } })
+      if (change === 'pin') f.registry.pinnedSessionIds.push(id)
+      if (change === 'live') f.live.set(id, { header: { id } })
+      if (change === 'schedule') f.schedules.push({ status: 'active', involvedSessionIds: [id] })
+      if (change === 'revision') await writeFile(path, 'changed')
+      if (change === 'disabled') enabled = false
+      if (change === 'unarchive') f.registry.archivedSessionIds.splice(0)
+    } })
+    const path = await f.add('ordinary')
+    await f.registry.archiveSession('ordinary')
+    assert.equal(await f.runtime.remove('ordinary', () => enabled), null, change)
+    assert.deepEqual(f.deletions, [], change)
   }
 })
 

@@ -150,6 +150,16 @@ test('unarchive and rearchive reset the previous clock, also when a clock write 
   assert.deepEqual(f.actions, [['delete', 'session']]);
 });
 
+test('new settings enable deletion after seven days; saved opt-outs survive restart', async () => {
+  const f = fixture();
+  const sweeper = f.boot();
+  assert.equal((await sweeper.snapshot()).config.deleteOn, true);
+  assert.equal(DEFAULT_CONFIG.deleteDays, 7);
+  await sweeper.save({ baseConfig: config(), config: config({ deleteOn: false }) });
+  await sweeper.close();
+  assert.equal((await f.boot().snapshot()).config.deleteOn, false);
+});
+
 test('HTTP settings require a current base and explicit confirmation for deletion changes', async () => {
   const f = fixture();
   const sweeper = f.boot();
@@ -159,11 +169,13 @@ test('HTTP settings require a current base and explicit confirmation for deletio
     return [response.status, await response.json()];
   }
   const enabled = config({ deleteOn: true });
-  assert.deepEqual(await post({ baseConfig: config(), config: enabled }), [400, { error: 'confirmation-required' }]);
-  const good = await post({ baseConfig: config(), config: enabled, confirmed: true });
+  const disabled = config({ deleteOn: false });
+  assert.equal((await post({ baseConfig: enabled, config: disabled }))[0], 200);
+  assert.deepEqual(await post({ baseConfig: disabled, config: enabled }), [400, { error: 'confirmation-required' }]);
+  const good = await post({ baseConfig: disabled, config: enabled, confirmed: true });
   assert.equal(good[0], 200);
   assert.deepEqual(good[1].config, enabled);
-  assert.deepEqual(await post({ baseConfig: config(), config: enabled, confirmed: true }), [409, { error: 'conflict' }]);
+  assert.deepEqual(await post({ baseConfig: disabled, config: enabled, confirmed: true }), [409, { error: 'conflict' }]);
   assert.deepEqual(await post({ baseConfig: enabled, config: config({ deleteOn: true, deleteDays: 2 }) }), [400, { error: 'confirmation-required' }]);
   assert.deepEqual(await post({ baseConfig: enabled, config: config({ deleteDays: 0 }) }), [400, { error: 'invalid-settings' }]);
   assert.deepEqual(await post({ baseConfig: enabled, config: config() }, { 'content-type': 'application/json', 'sec-fetch-site': 'cross-site' }), [400, { error: 'invalid-settings' }]);

@@ -1,5 +1,5 @@
 export const DAY_MS = 86_400_000;
-export const DEFAULT_CONFIG = Object.freeze({ archiveOn: true, archiveDays: 30, deleteOn: false, deleteDays: 7 });
+export const DEFAULT_CONFIG = Object.freeze({ archiveOn: true, archiveDays: 30, deleteOn: true, deleteDays: 7 });
 
 const configKeys = Object.keys(DEFAULT_CONFIG);
 const daysValid = (n) => Number.isSafeInteger(n) && n >= 1 && n <= 3650;

@@ -1,26 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
-import { lstat, open, readdir, realpath, rmdir, unlink } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
-const supportedVersion = '0.2.2-rc.5'
 const ACTIVITY_RETRY_DELAY_MS = 3_000
-const generationName = /^session(?:\.v[1-4])?\.jsonl(?:\.zstd)?$/
+const generationName = /^session(?:\.v[1-9]\d*)?\.jsonl(?:\.zstd)?$/
 const vetoArchive = Symbol('sweeper archive veto')
-
-function installedVersion(ctx) {
-  try {
-    // Use the launcher's manifest, just as the rc.5 plugin manager does.
-    const anchor = ctx.get('profileContext')?.installAnchor
-    if (typeof anchor !== 'string' || !isAbsolute(anchor) || basename(anchor) !== 'package.json') return undefined
-    const manifest = JSON.parse(readFileSync(anchor, 'utf8'))
-    return manifest.name === '@deepseek-ai/dsh' ? manifest.version : undefined
-  } catch {
-    return undefined
-  }
-}
 
 function identity(stats) {
   return [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs, stats.birthtimeNs].join(':')
@@ -44,12 +30,11 @@ async function verifiedDirectory(path) {
 }
 
 async function inspectedFiles(persistence, snapshot) {
-  if (snapshot?.location?.kind !== 'jsonl' || snapshot.formatStatus !== 'current') return null
   const expected = persistence.locate(snapshot.header)
-  if (expected?.kind !== 'jsonl' || expected.path !== snapshot.location.path) return null
+  if (expected?.kind !== 'jsonl' || (snapshot.location && expected.path !== snapshot.location.path)) return null
   const root = persistence.root
   const path = expected.path
-  if (!isAbsolute(path) || path !== resolve(path) || !/^session\.v4\.jsonl(?:\.zstd)?$/.test(basename(path))) return null
+  if (!isAbsolute(path) || path !== resolve(path) || !generationName.test(basename(path))) return null
   const parts = relative(root, path).split(sep)
   if (parts.length !== 3 || parts.some(part => !part || part === '..' || part === '.') || join(root, ...parts) !== path) return null
   const parent = dirname(path)
@@ -59,17 +44,15 @@ async function inspectedFiles(persistence, snapshot) {
     const compressed = path.endsWith('.zstd')
     if (entries.some(entry => !entry.isFile() || !generationName.test(entry.name)
       || entry.name.endsWith('.zstd') !== compressed)) return null
-    const files = []
     let bytes = 0
-    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    for (const entry of entries) {
       const filePath = join(parent, entry.name)
       const stats = await lstat(filePath, { bigint: true })
       if (!stats.isFile() || stats.nlink !== 1n || await realpath(filePath) !== filePath) return null
       bytes += Number(stats.size)
-      files.push({ path: filePath, revision: identity(stats) })
     }
-    if (!Number.isSafeInteger(bytes) || !files.some(file => file.path === path)) return null
-    return { path, parent, files, bytes }
+    if (!Number.isSafeInteger(bytes) || !entries.length) return null
+    return { bytes }
   } catch (error) {
     if (error?.code === 'ENOENT') return null
     throw error
@@ -96,16 +79,13 @@ async function lastEventTime(persistence, snapshot) {
 export function createRuntime(ctx, options = {}) {
   const registry = ctx.get('workspaceRegistry')
   const persistence = ctx.get('sessionPersistence')
-  const supportedRuntime = (options.version ?? installedVersion(ctx)) === supportedVersion
-  const platform = options.platform ?? process.platform
-  const nativeQueue = supportedRuntime && typeof registry?.enqueueOperation === 'function'
-  const jsonl = supportedRuntime && persistence?.name === 'session-persistence-jsonl'
-    && typeof persistence.locate === 'function'
-    && typeof persistence.root === 'string'
-    && isAbsolute(persistence.root)
-  const deleteAvailable = nativeQueue && jsonl && platform === 'win32'
-    && (process.platform !== 'win32' || /^[a-z]:[\\/]/i.test(persistence.root))
-    && typeof registry.requireState === 'function' && typeof registry.setState === 'function'
+  const nativeQueue = typeof registry?.enqueueOperation === 'function'
+  const deleteAvailable = typeof registry?.deleteSession === 'function'
+    && typeof persistence?.capabilities === 'function' && persistence.capabilities().delete === true
+  // Local JSONL directories may contain unrelated files. Inspect only on admission;
+  // the registry owns deletion, locking, cache invalidation and notifications.
+  const inspectLocal = typeof persistence?.locate === 'function'
+    && typeof persistence.root === 'string' && isAbsolute(persistence.root)
   const candidates = new AsyncLocalStorage()
   const log = ctx.logger
   // JSONL exposes no activity timestamp; reuse exact scans only for unchanged revisions.
@@ -154,7 +134,7 @@ export function createRuntime(ctx, options = {}) {
         ids.add(header.parentSession)
         ids.add(header.id)
       }
-      if (header.origin === 'subagent' || header.isSeeded) ids.add(header.id)
+      if (header.origin === 'subagent' || header.origin === 'side' || header.isSeeded) ids.add(header.id)
     }
     return ids
   }
@@ -179,8 +159,7 @@ export function createRuntime(ctx, options = {}) {
   async function currentRecord(snapshot, archived, protectedIds, schedules, strict = false) {
     const { header } = snapshot
     let updatedAt = Number.isFinite(header.createdAt) ? header.createdAt : null
-    let sizeBytes = snapshot.sizeBytes
-    let inspected = null
+    const sizeBytes = snapshot.sizeBytes
     let activityReadable = true
     try {
       const eventTime = await activityTime(snapshot)
@@ -189,19 +168,11 @@ export function createRuntime(ctx, options = {}) {
       activityReadable = false
       if (strict) throw error
     }
-    if (jsonl && snapshot.location?.kind === 'jsonl') {
-      try {
-        inspected = await inspectedFiles(persistence, snapshot)
-        if (inspected) sizeBytes = inspected.bytes
-      } catch (error) {
-        if (strict && error?.code !== 'ENOENT') throw error
-      }
-    }
     return {
       id: header.id, updatedAt, archived: archived.has(header.id), sizeBytes,
       protected: immediatelyProtected(header.id) || protectedIds.has(header.id) || schedules.has(header.id)
         || !activityReadable || updatedAt === null || !Number.isFinite(updatedAt),
-      deletable: Boolean(deleteAvailable && inspected),
+      deletable: deleteAvailable && snapshot.revision != null,
     }
   }
 
@@ -353,8 +324,7 @@ export function createRuntime(ctx, options = {}) {
     if (!nativeQueue) return null
     try {
       const unit = ctx.get('storageDomain')?.get('workspace')?.unit
-      if (unit?.descriptor?.name !== 'workspace' || unit.descriptor.version !== 2) return null
-      // The rc.5 workspace spec defaults to the JSON backend's single document.
+      if (unit?.descriptor?.name !== 'workspace' || ![2, 3].includes(unit.descriptor.version)) return null
       const path = unit.path
       if (typeof path !== 'string' || !isAbsolute(path) || basename(path) !== 'workspace.json'
         || !await verifiedDirectory(dirname(path))) return null
@@ -369,9 +339,9 @@ export function createRuntime(ctx, options = {}) {
         if (!current.isFile() || identity(before) !== identity(pathEntry) || identity(before) !== identity(after)
           || identity(before) !== identity(current)) return null
         const decoded = JSON.parse(bytes.toString('utf8'))
-        // rc.5 can retain undefined optional keys in memory that JSON omits.
+        // Memory can retain undefined optional keys that JSON omits.
         // Check the relevant IDs; hash the full document and its file identity.
-        if (decoded?.unit?.name !== 'workspace' || decoded.unit.version !== 2
+        if (decoded?.unit?.name !== 'workspace' || decoded.unit.version !== unit.descriptor.version
           || decoded.global?.pendingMutation !== undefined
           || !Array.isArray(decoded.global?.archivedSessionIds)
           || !isDeepStrictEqual(decoded.global.archivedSessionIds, registry.archivedSessionIds)) return null
@@ -394,69 +364,38 @@ export function createRuntime(ctx, options = {}) {
     await Promise.allSettled([...activeReads, activityRefresh])
   }
 
-  async function finishRemoval(id) {
-    for (const workspace of registry.list()) await workspace.detachSession(id)
-    const state = registry.requireState()
-    await registry.setState({ ...state, archivedSessionIds: state.archivedSessionIds.filter(value => value !== id) })
-    for (const cache of ['headers', 'sessionPaths', 'missingSessionPaths', 'invalidSessionPaths']) registry[cache]?.delete(id)
-    // Projection cache failure cannot undo the committed deletion.
-    try {
-      await ctx.get('sessionProjectionCache')?.requireTable()?.delete(id)
-    } catch (error) {
-      log.warn('Sweeper could not clear a deleted session projection: %s', error)
-    }
-    try {
-      ctx.emit('api-session/removed', id)
-    } catch (error) {
-      log.warn('Sweeper could not notify clients of a deleted session: %s', error)
-    }
-  }
-
   async function remove(id, stillEligible) {
-    if (!deleteAvailable || typeof stillEligible !== 'function' || !stillEligible(id)) return null
-    return registry.enqueueOperation(async () => {
-      if (!registry.archivedSessionIds.includes(id) || immediatelyProtected(id) || !stillEligible(id)) return null
+    if (!deleteAvailable || typeof stillEligible !== 'function') return null
+    const eligible = () => !closing && registry.archivedSessionIds.includes(id) && !immediatelyProtected(id) && stillEligible(id)
+    if (!eligible()) return null
+    try {
       const initial = await verify(id)
-      if (!initial?.record.archived || initial.record.protected || !initial.record.deletable || !stillEligible(id)) return null
-      let handle
-      try {
-        handle = await persistence.open(id, 'write')
-      } catch (error) {
-        if (error?.name === 'SessionAlreadyOwnedError' || error?.name === 'SessionPersistenceNotFoundError') return null
-        throw error
-      }
+      if (!initial?.record.archived || initial.record.protected || !initial.record.deletable || !eligible()) return null
+      const handle = await persistence.open(id, 'read')
       try {
         if (hasGoal((await handle.read()).events)) return null
-        const fresh = await verify(id)
-        if (!fresh?.record.archived || fresh.record.protected || !fresh.record.deletable
-          || fresh.snapshot.revision !== initial.snapshot.revision || !stillEligible(id)) return null
-        // Clear only known, verified concrete artifacts. The current generation stays
-        // visible until the last unlink, so a partial file-system failure remains retryable.
-        const confirmed = await inspectedFiles(persistence, fresh.snapshot)
-        if (!confirmed || !stillEligible(id) || immediatelyProtected(id)) return null
-        const activity = await ctx.waterfall('workspace/session-activity', { sessionId: id }, () => Promise.resolve([]))
-        if (activity.length > 0) return null
-        const ordered = [...confirmed.files.filter(file => file.path !== confirmed.path),
-          confirmed.files.find(file => file.path === confirmed.path)]
-        for (const file of ordered) {
-          if (!stillEligible(id) || immediatelyProtected(id)) return null
-          const stats = await lstat(file.path, { bigint: true })
-          if (!stats.isFile() || stats.nlink !== 1n || identity(stats) !== file.revision
-            || !await verifiedDirectory(confirmed.parent) || await realpath(file.path) !== file.path
-            || !stillEligible(id) || immediatelyProtected(id)) return null
-          await unlink(file.path)
-        }
-        try {
-          await rmdir(confirmed.parent)
-        } catch (error) {
-          if (error?.code !== 'ENOENT') log.warn('Sweeper could not remove an empty session directory: %s', error)
-        }
-        await finishRemoval(id)
-        return { at: Date.now(), bytes: confirmed.bytes }
       } finally {
         await handle.close()
       }
-    })
+      const inspected = inspectLocal ? await inspectedFiles(persistence, initial.snapshot) : null
+      if (inspectLocal && !inspected) return null
+      // Native deletion stops even active sessions and cascades to descendants.
+      // Check activity ourselves, then refresh both stored and live relationships.
+      const activity = await ctx.waterfall('workspace/session-activity', { sessionId: id }, () => Promise.resolve([]))
+      if (activity.length > 0 || !eligible()) return null
+      const fresh = await verify(id)
+      if (!fresh?.record.archived || fresh.record.protected || !fresh.record.deletable
+        || fresh.snapshot.revision !== initial.snapshot.revision || !eligible()) return null
+      // Never hold the registry queue here: deleteSession re-enters it on commit.
+      const deleted = await registry.deleteSession(id)
+      if (!deleted.includes(id)) return null
+      activityCache.delete(id)
+      return { at: Date.now(), bytes: inspected?.bytes ?? fresh.record.sizeBytes }
+    } catch (error) {
+      if (['SessionAlreadyOwnedError', 'SessionPersistenceNotFoundError', 'WorkspaceUnknownSessionError',
+        'WorkspaceSessionDeleteOriginError', 'WorkspaceSessionReleaseTimeoutError'].includes(error?.name)) return null
+      throw error
+    }
   }
 
   return { list, summary, close, archive, remove, deleteAvailable, withArchived, archiveContinuityToken }
