@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Conversation sweeper">
+  <defs>
+    <linearGradient id="sweeper-fern" x2="0" y2="1">
+      <stop stop-color="#19594d"/><stop offset="1" stop-color="#103b39"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#sweeper-fern)"/>
+  <rect x=".6" y=".6" width="62.8" height="62.8" rx="15.6" fill="none" stroke="#fff" stroke-opacity=".11" stroke-width="1.2"/>
+  <path d="M49 13 34 31" stroke="#8df0c9" stroke-width="8" stroke-linecap="round"/>
+  <path fill="#8df0c9" d="M23 29q7-10 16-3t1 17Z"/>
+  <path fill="#ffdc91" d="M21 31 39 46q-5 7-13 8l3-8-8 8q-8-1-13-8 9-4 13-15Z"/>
+  <path fill="#ffdc91" d="M17 12q1 6 6 7-5 1-6 7-1-6-6-7 5-1 6-7Z"/>
+</svg>

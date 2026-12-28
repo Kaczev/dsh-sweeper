@@ -24,20 +24,28 @@ function protectLpipe(id) {
 
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
 
+async function readPayload(request) {
+  if (request.method !== 'POST' || request.headers.get('sec-fetch-site') === 'cross-site' ||
+      request.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') return null;
+  try {
+    const text = await request.text();
+    return text.length <= 4096 ? JSON.parse(text) : null;
+  } catch { return null; }
+}
+
+export async function deletionRoute(remove, request) {
+  const body = await readPayload(request);
+  if (body?.confirmed !== true) return json({ error: 'invalid' }, 400);
+  const result = await remove(body.sessionId);
+  return json(result, result.error ? 409 : 200);
+}
+
 export function settingsRoute(sweeper, request, warn = () => {}) {
   return (async () => {
     try {
       if (request.method === 'POST') {
-        if (request.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json' ||
-            request.headers.get('sec-fetch-site') === 'cross-site') return json({ error: 'invalid-settings' }, 400);
-        let body;
-        try {
-          const text = await request.text();
-          if (text.length > 4096) return json({ error: 'invalid-settings' }, 400);
-          body = JSON.parse(text);
-        } catch {
-          return json({ error: 'invalid-settings' }, 400);
-        }
+        const body = await readPayload(request);
+        if (!body) return json({ error: 'invalid-settings' }, 400);
         await sweeper.save(body);
       }
       const retryActivity = request.method === 'GET' && new URL(request.url).searchParams.get('retryActivity') === '1';
@@ -69,6 +77,10 @@ export async function apply(ctx) {
     });
     ctx.on('api-session/removed', () => sweeper.invalidate());
     ctx.on('workspace/session-deleted', () => sweeper.invalidate());
+    ctx.effect(() => ctx.connection.fetch.register({
+      path: '/api/dsh-sweeper/delete', methods: ['POST'], requestBody: 'buffered',
+      fetch: (request) => deletionRoute(runtime.removeNow, request),
+    }));
     ctx.effect(() => ctx.connection.fetch.register({
       path: settingsPath, methods: ['GET', 'POST'], requestBody: 'buffered',
       fetch: (request) => settingsRoute(sweeper, request, warn),

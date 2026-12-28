@@ -398,5 +398,27 @@ export function createRuntime(ctx, options = {}) {
     }
   }
 
-  return { list, summary, close, archive, remove, deleteAvailable, withArchived, archiveContinuityToken }
+  // Manual deletion explicitly permits active work. Never use it for timed cleanup.
+  async function removeNow(id) {
+    if (typeof id !== 'string' || !id || id !== id.trim() || id.length > 512 || /[\\/\x00-\x1f\x7f]/.test(id) || !/[\p{L}\p{N}]/u.test(id)) return { error: 'invalid' }
+    if (closing || !deleteAvailable) return { error: 'unsupported' }
+    if (options.protectedSession?.(id)) return { error: 'protectedSession' }
+    try {
+      const deleted = await registry.deleteSession(id)
+      for (const key of deleted) activityCache.delete(key)
+      return deleted.includes(id) ? { sessionId: id, count: deleted.length } : { error: 'deleteFailed' }
+    } catch (error) {
+      switch (error?.name) {
+        case 'WorkspaceUnknownSessionError': return { error: 'missing' }
+        case 'WorkspaceSessionDeleteOriginError': return { error: 'childSession' }
+        case 'SessionAlreadyOwnedError':
+        case 'WorkspaceSessionReleaseTimeoutError': return { error: 'occupied' }
+        default:
+          log?.warn('Manual deletion failed: %s', error)
+          return { error: 'deleteFailed' }
+      }
+    }
+  }
+
+  return { list, summary, close, archive, remove, removeNow, deleteAvailable, withArchived, archiveContinuityToken }
 }

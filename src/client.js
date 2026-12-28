@@ -7,6 +7,13 @@ window.__ModuleLoader__.load({
     const configSlot = 'plugins.bundle.config';
     const messages = {
       zh: {
+        remove: '删除对话', removeTitle: '永久删除这条对话？', untitled: '未命名对话',
+        scope: '这条对话、下属子会话和侧聊将永久删除，无法恢复。正在执行的任务会停止。',
+        confirmRemove: '永久删除', stopRemove: '停止并删除', removing: '正在删除…',
+        protectedSession: '主对话受保护。请先检查 Life Pipline 主对话设置。',
+        occupied: '对话仍被占用，请稍后重试。', missing: '找不到这条对话，请刷新列表。',
+        childSession: '无法单独删除这个子会话。', unsupported: '当前存储不支持删除。',
+        deleteFailed: '无法确认删除结果，请刷新列表后再试。',
         storage: '对话总占用', storageHelp: '按存储后端提供的会话记录大小统计，不含附件与缓存。', activityPending: '正在后台核对对话活动时间；核对完成前不会自动判断闲置。',
         activityError: '暂时未能核对对话活动时间。清扫器会稍后重试。', retryActivity: '重试核对',
         activityRetrying: '正在重试核对对话活动时间。', activityComplete: '对话活动时间核对完成。',
@@ -40,6 +47,13 @@ window.__ModuleLoader__.load({
         permanent: '永久删除后无法恢复。', cancel: '取消', enableSave: '启用并保存', shortenSave: '缩短并保存',
       },
       en: {
+        remove: 'Delete conversation', removeTitle: 'Permanently delete this conversation?', untitled: 'Untitled conversation',
+        scope: 'This will stop running tasks and permanently delete the conversation, its subagent conversations and side chats. This cannot be undone.',
+        confirmRemove: 'Delete permanently', stopRemove: 'Stop and delete', removing: 'Deleting…',
+        protectedSession: 'The main conversation is protected. Check your Life Pipline settings.',
+        occupied: 'This conversation is still in use. Try again later.', missing: 'Conversation not found. Refresh the list.',
+        childSession: 'This subagent conversation cannot be deleted separately.', unsupported: 'This storage backend does not support deletion.',
+        deleteFailed: 'Could not confirm deletion. Refresh the list before trying again.',
         storage: 'Conversation storage', storageHelp: 'Based on session sizes reported by the storage backend; excludes attachments and caches.', activityPending: 'Checking conversation activity in the background; idle status will be available when the check finishes.',
         activityError: 'Conversation activity could not be checked yet. Sweeper will try again later.', retryActivity: 'Retry activity check',
         activityRetrying: 'Retrying the conversation activity check.', activityComplete: 'Conversation activity check complete.',
@@ -621,10 +635,94 @@ window.__ModuleLoader__.load({
           h(DeleteDialog, { pending, t, onClose: () => setPending(null), onConfirm: save })) : statusRow(false));
     }
 
+    function installDeletion(ctx) {
+      let open;
+      const register = (name, view, order) => ctx.slots.inject(name, () => ctx.slots.register({
+        name, id: 'sweeper-delete', order, locale: namespace,
+      }, view));
+      const icon = h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+      h('path', { d: 'M10 11v6m4-6v6m5-11v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2' }));
+
+      register('conversation.session.header.actions', ({ t, sessionId }) =>
+        h('button', { type: 'button', className: 'dsweep-remove', title: t('remove'), 'aria-label': t('remove'),
+          onClick: () => open?.({ sessionId }) }, icon), 30);
+      register('sidebar.workspaces.session.menu.item', ({ t, sessionId, displayTitle, useMenuOpenState }) => {
+        const [, setOpen] = useMenuOpenState();
+        return h('button', { type: 'button', role: 'menuitem', className: 'dsweep-remove', onClick() {
+          setOpen(false);
+          open?.({ sessionId, displayTitle });
+        } }, icon, t('remove'));
+      }, 400);
+
+      function Confirm({ target, close, useSessions, t }) {
+        const { sessionId } = target;
+        const summary = useSessions(s => s.byId?.[sessionId]);
+        const dialog = React.useRef(null);
+        const sending = React.useRef(false);
+        const [status, setStatus] = React.useState('');
+        const busy = status === 'removing';
+        const id = React.useId();
+        React.useEffect(() => {
+          if (status && !busy) dialog.current.querySelector('button').focus();
+        }, [status]);
+        React.useEffect(() => {
+          const node = dialog.current;
+          node.showModal();
+          node.querySelector('button').focus();
+          return () => node.close();
+        }, []);
+        async function confirm() {
+          if (sending.current) return;
+          sending.current = true;
+          setStatus('removing');
+          try {
+            const response = await fetch('./api/dsh-sweeper/delete', {
+              method: 'POST', credentials: 'same-origin', redirect: 'error', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sessionId, confirmed: true }), signal: AbortSignal.timeout(60000),
+            });
+            const result = await response.json();
+            if (response.ok && result.sessionId === sessionId && result.count > 0) return close();
+            setStatus(['occupied', 'protectedSession', 'missing', 'unsupported', 'childSession'].includes(result.error) ? result.error : 'deleteFailed');
+          } catch { setStatus('deleteFailed'); }
+          finally { sending.current = false; }
+        }
+        return h('div', { className: 'dsweeper' }, h('style', null, css),
+          h('dialog', { ref: dialog, 'aria-labelledby': id, 'aria-describedby': `${id}-target ${id}-scope`,
+            style: { overflowWrap: 'anywhere' }, onCancel(e) { e.preventDefault(); if (!sending.current) close(); } },
+          h('h2', { id }, t('removeTitle')),
+          h('p', { id: `${id}-target` }, h('strong', null, summary?.title || target.displayTitle || summary?.displayTitle || t('untitled')),
+            h('br'), h('span', { className: 'sweep-small' }, sessionId)),
+          h('p', { id: `${id}-scope` }, t('scope')),
+          busy && h('progress', { 'aria-label': t('removing'), style: { width: '100%' } }),
+          status && !busy && h('p', { role: 'alert', className: 'sweep-error' }, t(status)),
+          h('div', { className: 'sweep-dialog-actions' },
+            h('button', { type: 'button', className: 'sweep-button', disabled: busy, onClick: close }, t('cancel')),
+            h('button', { type: 'button', className: 'sweep-button sweep-danger', disabled: busy || !!status && status !== 'occupied',
+              onClick: confirm }, t(busy ? 'removing' : summary?.running ? 'stopRemove' : 'confirmRemove')))));
+      }
+
+      register('shell.overlay', ({ t, useSessions }) => {
+        const [target, setTarget] = React.useState(null);
+        React.useEffect(() => {
+          open = next => setTarget(current => current ?? next);
+          return () => { open = undefined; };
+        }, []);
+        return h(React.Fragment, null, h('style', null, `
+          .dsweep-remove { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; flex:none; border:0; padding:0; border-radius:6px; background:transparent; color:var(--dsw-alias-label-secondary); cursor:pointer; }
+          .dsweep-remove[role=menuitem] { display:flex; box-sizing:border-box; width:100%; height:auto; padding:7px 8px; gap:6px; justify-content:start; font:inherit; font-size:13px; line-height:20px; color:var(--dsw-alias-state-error-primary); }
+          .dsweep-remove[role=menuitem] svg { flex:none; width:14px; height:14px; }
+          .dsweep-remove:is(:hover,:focus-visible) { background:var(--dsw-alias-interactive-bg-hover); color:var(--dsw-alias-state-error-primary); }
+          .dsweep-remove:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:-2px; }
+        `), target && h(Confirm, { t, useSessions, target, close: () => setTarget(null) }));
+      }, 100);
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(namespace, messages));
+        installDeletion(ctx);
         ctx.slots.inject(configSlot, () => ctx.slots.register({
           name: configSlot, key: '@kaczev/dsh-sweeper', locale: namespace,
         }, ({ t, view }) => view === 'page' ? h(Settings, { t }) : null));
