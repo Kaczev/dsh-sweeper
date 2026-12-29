@@ -57,6 +57,28 @@ function settingsPage(fetch) {
   };
 }
 
+test('native session deletion follows Archive without a second divider or legacy row', () => {
+  let menu, messages;
+  const slots = [];
+  const ctx = {
+    effect: start => start(),
+    get: key => key === 'contextMenus' && { register: contribution => { menu = contribution; } },
+    locale: { register: (_, dict) => { messages = dict.zh; }, bind: () => key => messages[key] },
+    slots: { inject: (_, install) => install(), register: ({ name }) => slots.push(name) },
+  };
+  runInNewContext(readFileSync(new URL('../src/client.js', import.meta.url), 'utf8'), {
+    window: { __ModuleLoader__: { load: ({ factory }) => factory(() => ({ createElement() {} })).apply(ctx) } },
+  });
+  assert.equal(menu.target, 'session');
+  assert.equal(menu.order, 601);
+  const [action] = menu.resolve({ sessionId: 'selected' });
+  assert.equal(action.label, '删除会话');
+  assert.equal(action.afterContent, true);
+  assert.ok(!action.separatorBefore);
+  assert.equal(action.danger, true);
+  assert.ok(!slots.includes('sidebar.workspaces.session.menu.item'));
+});
+
 test('manual deletion requires confirmation and preserves exact IDs and main conversation protection', async () => {
   const calls = [];
   const services = {

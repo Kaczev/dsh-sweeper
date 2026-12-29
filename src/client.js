@@ -7,8 +7,8 @@ window.__ModuleLoader__.load({
     const configSlot = 'plugins.bundle.config';
     const messages = {
       zh: {
-        remove: '删除对话', removeTitle: '永久删除这条对话？', untitled: '未命名对话',
-        scope: '这条对话、下属子会话和侧聊将永久删除，无法恢复。正在执行的任务会停止。',
+        remove: '删除会话', removeTitle: '永久删除此会话？', untitled: '未命名会话',
+        scope: '此会话、下属子会话和侧聊将永久删除，无法恢复。正在执行的任务会停止。',
         confirmRemove: '永久删除', stopRemove: '停止并删除', removing: '正在删除…',
         protectedSession: '主对话受保护。请先检查 Life Pipline 主对话设置。',
         occupied: '对话仍被占用，请稍后重试。', missing: '找不到这条对话，请刷新列表。',
@@ -47,7 +47,7 @@ window.__ModuleLoader__.load({
         permanent: '永久删除后无法恢复。', cancel: '取消', enableSave: '启用并保存', shortenSave: '缩短并保存',
       },
       en: {
-        remove: 'Delete conversation', removeTitle: 'Permanently delete this conversation?', untitled: 'Untitled conversation',
+        remove: 'Delete session', removeTitle: 'Permanently delete this session?', untitled: 'Untitled session',
         scope: 'This will stop running tasks and permanently delete the conversation, its subagent conversations and side chats. This cannot be undone.',
         confirmRemove: 'Delete permanently', stopRemove: 'Stop and delete', removing: 'Deleting…',
         protectedSession: 'The main conversation is protected. Check your Life Pipline settings.',
@@ -647,7 +647,18 @@ window.__ModuleLoader__.load({
       register('conversation.session.header.actions', ({ t, sessionId }) =>
         h('button', { type: 'button', className: 'dsweep-remove', title: t('remove'), 'aria-label': t('remove'),
           onClick: () => open?.({ sessionId }) }, icon), 30);
-      register('sidebar.workspaces.session.menu.item', ({ t, sessionId, displayTitle, useMenuOpenState }) => {
+      const menus = ctx.get?.('contextMenus');
+      if (menus) {
+        const t = ctx.locale.bind(namespace);
+        // DSH places Archive at 600, after the component rows, with a leading divider.
+        ctx.effect(() => menus.register({
+          id: 'sweeper.delete', target: 'session', order: 601, observe: () => [ctx.locale],
+          resolve: ({ sessionId, displayTitle }) => [{
+            id: 'delete', label: t('remove'), icon: { key: 'workspace.delete' },
+            afterContent: true, danger: true, run: () => open?.({ sessionId, displayTitle }),
+          }],
+        }));
+      } else register('sidebar.workspaces.session.menu.item', ({ t, sessionId, displayTitle, useMenuOpenState }) => {
         const [, setOpen] = useMenuOpenState();
         return h('button', { type: 'button', role: 'menuitem', className: 'dsweep-remove', onClick() {
           setOpen(false);
